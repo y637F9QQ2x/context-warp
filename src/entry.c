@@ -205,6 +205,12 @@ void go(char *args, int len)
     BOF_OA      oa;
     BOF_CID     cid;
 
+    /* ---- Null-args guard (COFFLoader passes go(NULL, 0)) ----------- */
+    if (!args || len < 13) {
+        BeaconPrintf(CALLBACK_ERROR, "no args");
+        g_init = 0; return;
+    }
+
     /* ---- Parse operator arguments ---------------------------------- */
     BeaconDataParse(&parser, args, len);
     pid   = BeaconDataInt(&parser);

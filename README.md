@@ -1,110 +1,117 @@
 # context-warp
 
-Cross-process shellcode execution via APC CONTEXT manipulation. Chains NtQueueApcThreadEx2 with the undocumented r9 CONTEXT pointer to redirect thread execution through NtContinueEx without triggering SetContextThread ETW-TI events.
+Cross-process shellcode execution via APC CONTEXT manipulation.
 
-## Primitive
+## Mechanism
 
-APC callbacks queued via NtQueueApcThreadEx2 receive a writable CONTEXT pointer in r9 (4th register argument), undocumented in the standard PAPCFUNC signature. An 8-byte position-independent stub writes the shellcode address (passed via rcx/SysArg1) into CONTEXT.Rip (+0xF8). On APC return, NtContinueEx restores the modified CONTEXT, redirecting thread execution to the shellcode.
+NtQueueApcThreadEx2 delivers an APC whose callback receives a **writable
+CONTEXT pointer in r9** (4th register argument, undocumented in the
+standard PAPCFUNC signature).  An 8-byte position-independent stub writes
+the shellcode address (passed via SysArg1/rcx) into CONTEXT.Rip (+0xF8).
+On return, NtContinueEx restores the modified CONTEXT, redirecting thread
+execution to the shellcode.
 
-Combined with pagefile-backed section W^X mapping (local RW write, remote RX map), the entire injection chain avoids ALLOCVM_REMOTE, WRITEVM_REMOTE, SetContextThread, and PROTECTEXECVM ETW-TI events.
+Payload delivery uses pagefile-backed section mapping (local RW write,
+remote RX map) for strict W^X compliance.
 
 ### Novel findings (build 29716)
 
-- Flag 0x2 (CALLBACK_DATA_CONTEXT) is blocked from user mode. Kernel flag validation mask 0xFFFEFFFE explicitly rejects it (STATUS_INVALID_PARAMETER).
-- Flag 0x10000 is the actual callback-data-context trigger from user mode (not 0x2).
-- r9 CONTEXT pointer is universally available in ALL APC callbacks, making the mechanism work without special flags.
-- Rip modification persists through NtContinueEx -- confirmed both same-process and cross-process.
-- P4Home (+0x18) holds the APC callback address (not flags). P5Home (+0x20) holds internal APC flags. KiUserCallForwarder performs CFG check on P4Home.
+1. Flag 0x2 (CALLBACK_DATA_CONTEXT) is blocked from user mode -- kernel
+   flag mask 0xFFFEFFFE rejects it (STATUS_INVALID_PARAMETER).
+2. Flag 0x10000 is the actual callback-data-context trigger from user mode.
+3. r9 CONTEXT pointer is universally available in ALL APC callbacks
+   (flag=0 included), making the mechanism work without special flags.
+4. Rip modification persists through NtContinueEx -- confirmed both
+   same-process and cross-process.
+5. Works identically as admin and standard user.
+
+### APC callback stub (8 bytes)
+
+```
+mov [r9+0xF8], rcx   ; CONTEXT.Rip = rcx (shellcode address)
+ret                   ; -> NtContinueEx restores modified CONTEXT
+```
+
+## Telemetry profile
+
+### ETW-TI events
+
+| Event            | Fires? | Notes                                   |
+|------------------|--------|-----------------------------------------|
+| MapViewRemote    | YES    | NtMapViewOfSection to target (low prio) |
+| QueueApcThread   | YES    | NtQueueApcThreadEx2                     |
+| ALLOCVM_REMOTE   | NO     | No VirtualAlloc on target               |
+| WRITEVM_REMOTE   | NO     | Write to local view only                |
+| SetContextThread | NO     | NtContinueEx gap (Praetorian 2025)      |
+| PROTECTEXECVM    | NO     | Direct RX mapping, no protection change |
+
+### Minifilter IRPs
+
+None.  No filesystem I/O.
+
+### Kernel callbacks
+
+| Callback              | Triggered? | Notes                        |
+|-----------------------|------------|------------------------------|
+| ObRegisterCallbacks   | YES        | Process + thread handle open |
+| PsSetCreateProcess... | NO         | No process creation          |
+| PsSetCreateThread...  | NO         | No thread creation           |
+
+### Handle access masks
+
+| Handle  | Access mask      | Hex    |
+|---------|------------------|--------|
+| Process | VM_OPERATION     | 0x0008 |
+| Thread  | SET_CONTEXT      | 0x0010 |
+| Section | MAP_READ\|WRITE\|EXECUTE | 0x000E |
+
+### User-mode hook evasion
+
+All NT API calls via indirect syscall (Hell's Hall SSN resolution +
+ntdll syscall;ret gadget) with return-address spoofing.
+
+### Known detection surface
+
+- Two ETW-TI events (MapViewRemote + QueueApcThread) fire but are
+  insufficient alone for correlation-based detection rules.
+- Section created with PAGE_EXECUTE_READWRITE (0x40) max protection.
+  This is required for the shared-section W^X pattern (local RW +
+  remote RX) but is logged as anomalous in kernel telemetry.  No
+  single view is ever simultaneously W+X.
+- MEM_MAPPED payload in target (not MEM_IMAGE).  Detectable by memory
+  provenance scanners if the mapped region is inspected.
+- ObRegisterCallbacks sees the process/thread handle opens with
+  minimal access masks.
+
+## Build
+
+```
+make            # -> context_warp.x64.o
+make verify     # -> OPSEC checks (DFR, strings, CRT)
+make test       # -> standalone .exe for debugging
+```
+
+Requires x86_64-w64-mingw32-gcc.
 
 ## Usage
 
 ```
-beacon> inline-execute context-warp.x64.o <pid> <tid> <shellcode>
+inline-execute context_warp.x64.o <pid> <tid> <shellcode>
 ```
 
 Arguments:
-1. `int` -- target process ID
-2. `int` -- target thread ID (thread to receive the APC)
-3. `b-binary` -- shellcode payload
+1. `pid` (int) -- target process ID
+2. `tid` (int) -- target thread ID (must be in the target process)
+3. `shellcode` (binary) -- raw shellcode payload
 
-The target thread must be in an alertable wait state, or the QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC flag (0x1) delivers immediately without requiring an alertable wait.
+The target thread receives a special user APC (flag 0x1) that delivers
+immediately without requiring an alertable wait state.
 
-## Injection Flow
+## OPSEC notes
 
-1. Open target process with PROCESS_VM_OPERATION only (no VM_WRITE requested)
-2. Open target thread with THREAD_SET_CONTEXT
-3. Create pagefile-backed section (SEC_COMMIT)
-4. Map RW view locally -- write 8-byte APC stub + shellcode
-5. Unmap local view (payload committed to section, reduces forensic residue)
-6. Map RX view in target process (strict W^X, no protection change)
-7. Queue APC via NtQueueApcThreadEx2 -- stub redirects CONTEXT.Rip to shellcode
-
-## OPSEC
-
-All NT APIs resolved via PEB walk + DJB2 hash (zero string residue). All syscalls dispatched through Hell's Hall SSN resolution + indirect syscall gadget in ntdll. Return-address spoofing on all calls via ntdll RET gadget trampoline.
-
-### ETW-TI event profile
-
-| Event | Fires | Notes |
-|---|---|---|
-| MapViewRemote | Yes | Low monitoring priority |
-| QueueApcThread | Yes | Unavoidable for APC delivery |
-| ALLOCVM_REMOTE | No | No VirtualAlloc on target |
-| WRITEVM_REMOTE | No | Write to local view only |
-| SetContextThread | No | NtContinueEx gap (Praetorian 2025) |
-| PROTECTEXECVM | No | Direct RX mapping, no protection change |
-
-### Handle access masks
-
-| Handle | Access | Justification |
-|---|---|---|
-| Process | PROCESS_VM_OPERATION (0x0008) | NtMapViewOfSection into target |
-| Thread | THREAD_SET_CONTEXT (0x0010) | NtQueueApcThreadEx2 |
-
-### Minifilter IRPs
-
-None. No file I/O performed.
-
-### Kernel callbacks
-
-- `ObRegisterCallbacks`: fires on NtOpenProcess + NtOpenThread (unavoidable, minimized access masks)
-- `PsSetCreateProcessNotifyRoutine`: not triggered (no process creation)
-- `PsSetCreateThreadNotifyRoutine`: not triggered (no thread creation)
-
-### Sigma / detection mapping
-
-- `QueueApcThread` from non-image memory (MEM_PRIVATE) is flaggable but requires specific telemetry
-- `MapViewRemote` + `QueueApcThread` correlation possible but high false-positive rate without ALLOCVM/WRITEVM chain
-- No `SetContextThread` event means standard injection-chain correlation rules do not trigger
-
-### Memory protection discipline
-
-- Section created with PAGE_EXECUTE_READWRITE (minimum for dual-view W^X pattern)
-- Local view: PAGE_READWRITE (write only, never executable)
-- Remote view: PAGE_EXECUTE_READ (execute only, never writable)
-- No single page is ever simultaneously W+X
-
-### Limitations
-
-- BOF code runs on beacon heap (MEM_PRIVATE) -- structural constraint, detectable by memory provenance scanners
-- Section MaximumProtection PAGE_EXECUTE_READWRITE is logged by kernel telemetry as anomalous
-- QueueApcThread ETW-TI event cannot be suppressed
-- Requires knowledge of target PID + TID
-
-## Build
-
-Requires x86_64-w64-mingw32 cross-compiler.
-
-```
-make
-```
-
-Verify OPSEC compliance:
-
-```
-make verify
-```
-
-## License
-
-MIT
+- Zero NTDLL$/KERNEL32$ DFR symbols in the COFF object.
+- Zero plaintext API name strings -- all resolved by DJB2 hash.
+- Strict W^X: local RW view unmapped before remote RX view is created.
+- Minimum access masks: PROCESS_VM_OPERATION + THREAD_SET_CONTEXT.
+- No VirtualAllocEx, NtWriteVirtualMemory, or NtSetContextThread calls.
+- Handle lifetime minimized: all handles closed immediately after APC queue.
