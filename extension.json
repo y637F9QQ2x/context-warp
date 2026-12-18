@@ -1,0 +1,40 @@
+{
+  "name": "context-warp",
+  "version": "1.0.0",
+  "command_name": "context-warp",
+  "extension_author": "Kazuma Matsumoto",
+  "original_author": "Kazuma Matsumoto",
+  "repo_url": "https://github.com/y637F9QQ2x/context-warp",
+  "help": "Cross-process code execution via APC CONTEXT.Rip manipulation through NtQueueApcThreadEx2 and NtContinueEx.",
+  "long_help": "Execute shellcode in a remote process by exploiting the undocumented writable CONTEXT pointer (r9) delivered to APC callbacks via NtQueueApcThreadEx2.\n\nPayload delivery uses pagefile-backed section mapping (local RW write, remote RX map) for strict W^X compliance. Avoids ALLOCVM_REMOTE, WRITEVM_REMOTE, SetContextThread, and PROTECTEXECVM ETW-TI events.\n\nAll NT APIs resolved via PEB walk + DJB2 hash (zero string residue). All syscalls dispatched via indirect syscall with return-address spoofing.\n\nArguments:\n  pid       - Target process ID (int)\n  tid       - Target thread ID, must belong to the target process (int)\n  shellcode - Raw shellcode payload (binary)\n\nUsage:\n  context-warp <pid> <tid> <shellcode_file>\n\nThe target thread receives a special user APC (flag 0x1) that delivers immediately without requiring an alertable wait state.",
+  "entrypoint": "go",
+  "depends_on": "coff-loader",
+  "init": "",
+  "files": [
+    {
+      "os": "windows",
+      "arch": "amd64",
+      "path": "context_warp.x64.o"
+    }
+  ],
+  "arguments": [
+    {
+      "name": "pid",
+      "desc": "Target process ID",
+      "type": "int",
+      "optional": false
+    },
+    {
+      "name": "tid",
+      "desc": "Target thread ID (must belong to the target process)",
+      "type": "int",
+      "optional": false
+    },
+    {
+      "name": "shellcode",
+      "desc": "Raw shellcode payload",
+      "type": "file",
+      "optional": false
+    }
+  ]
+}
