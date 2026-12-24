@@ -14,14 +14,14 @@ execution to the shellcode.
 Payload delivery uses pagefile-backed section mapping (local RW write,
 remote RX map) for strict W^X compliance.
 
-### Novel findings (build 29716)
+### Undocumented findings (build 29716)
 
-1. Flag 0x2 (CALLBACK_DATA_CONTEXT) is blocked from user mode -- kernel
+1. Flag 0x2 (CALLBACK_DATA_CONTEXT) is blocked from user mode; the kernel
    flag mask 0xFFFEFFFE rejects it (STATUS_INVALID_PARAMETER).
 2. Flag 0x10000 is the actual callback-data-context trigger from user mode.
 3. r9 CONTEXT pointer is universally available in ALL APC callbacks
    (flag=0 included), making the mechanism work without special flags.
-4. Rip modification persists through NtContinueEx -- confirmed both
+4. Rip modification persists through NtContinueEx. Confirmed both
    same-process and cross-process.
 5. Works identically as admin and standard user.
 
@@ -110,7 +110,7 @@ immediately without requiring an alertable wait state.
 ## OPSEC notes
 
 - Zero NTDLL$/KERNEL32$ DFR symbols in the COFF object.
-- Zero plaintext API name strings -- all resolved by DJB2 hash.
+- Zero plaintext API name strings; all resolved by DJB2 hash.
 - Strict W^X: local RW view unmapped before remote RX view is created.
 - Minimum access masks: PROCESS_VM_OPERATION + THREAD_SET_CONTEXT.
 - No VirtualAllocEx, NtWriteVirtualMemory, or NtSetContextThread calls.
